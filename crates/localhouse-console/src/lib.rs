@@ -51,12 +51,19 @@ pub struct ConsoleHandle {
 }
 
 impl ConsoleHandle {
-    /// Gracefully stops the embedded console server.
+    /// Gracefully stops the embedded console server, aborting lingering SSE/keep-alive
+    /// connections after a bounded wait so shutdown never hangs.
     pub async fn shutdown(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
-        let _ = self.task.await;
+        if tokio::time::timeout(Duration::from_millis(500), &mut self.task)
+            .await
+            .is_err()
+        {
+            self.task.abort();
+            let _ = self.task.await;
+        }
     }
 }
 
@@ -404,5 +411,46 @@ mod tests {
         drop(sse_resp);
 
         handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn console_shutdown_completes_with_open_sse_client() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = LocalhouseConfig::for_preset(Preset::Ci);
+        cfg.workspace.console_port = pick_free_port("127.0.0.1").expect("free port");
+
+        let logs = LogBuffer::new(16);
+        logs.push("zerobus", LogStream::Stdout, "sse open test line");
+
+        let state = ConsoleState {
+            started_at: Instant::now(),
+            config: Arc::new(cfg),
+            workspace_dir: tmp.path().to_path_buf(),
+            data_dir: tmp.path().join(".localhouse/data"),
+            services: Arc::new(RwLock::new(BTreeMap::new())),
+            logs,
+            auth_url: None,
+            ready: Arc::new(AtomicBool::new(true)),
+        };
+
+        let handle = start_console_server(state).await.expect("start console");
+        let client = reqwest::Client::new();
+
+        // Keep `sse_resp` intentionally open across shutdown.
+        let mut sse_resp = client
+            .get(format!("{}/api/v1/logs?stream=1", handle.url))
+            .send()
+            .await
+            .expect("open sse stream");
+        assert_eq!(sse_resp.status(), StatusCode::OK);
+        let chunk = sse_resp.chunk().await.expect("first chunk").expect("bytes");
+        assert!(String::from_utf8_lossy(&chunk).contains("sse open test line"));
+
+        let shutdown_result = tokio::time::timeout(Duration::from_secs(3), handle.shutdown()).await;
+        assert!(
+            shutdown_result.is_ok(),
+            "console shutdown hung with an open SSE client"
+        );
+        drop(sse_resp);
     }
 }

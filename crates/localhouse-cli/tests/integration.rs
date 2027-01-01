@@ -284,3 +284,253 @@ fn doctor_reports_port_conflict_with_exit_code_3_and_ci_action_emits_workflow() 
     assert!(yaml.contains("--only zerobus,sqlhouse"));
     assert!(!yaml.contains("secrets."));
 }
+
+#[tokio::test]
+async fn cli_install_verifies_sha256_and_rejects_mismatch() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bin_dir = tmp.path().join("bin");
+    let script = tmp.path().join("manifest_srv.py");
+    let target = localhouse_core::manifest::current_target_triple();
+    let srv_body = format!(
+        r##"import hashlib, http.server, io, json, os, signal, sys, tarfile
+
+payload = b"#!/bin/sh\necho mock-ok\n"
+buf = io.BytesIO()
+with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+    info = tarfile.TarInfo("mock-tool")
+    info.size = len(payload)
+    info.mode = 0o755
+    tf.addfile(info, io.BytesIO(payload))
+archive = buf.getvalue()
+good_sha = hashlib.sha256(archive).hexdigest()
+bad_sha = "0" * 64
+target = "{target}"
+
+server = http.server.HTTPServer(("127.0.0.1", 0), None)
+port = server.server_address[1]
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/json":
+            doc = {{
+                "schema_version": 1,
+                "tools": {{
+                    "mock-tool": {{
+                        "version": "0.1.0",
+                        "binary": "mock-tool",
+                        "artifacts": {{
+                            target: {{
+                                "url": f"http://127.0.0.1:{{port}}/mock-tool.tar.gz",
+                                "sha256": good_sha,
+                                "format": "tar.gz",
+                            }}
+                        }},
+                    }}
+                }},
+            }}
+            data = json.dumps(doc).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        elif self.path == "/bad/json":
+            doc = {{
+                "schema_version": 1,
+                "tools": {{
+                    "mock-tool": {{
+                        "version": "0.1.0",
+                        "binary": "mock-tool",
+                        "artifacts": {{
+                            target: {{
+                                "url": f"http://127.0.0.1:{{port}}/mock-tool.tar.gz",
+                                "sha256": bad_sha,
+                                "format": "tar.gz",
+                            }}
+                        }},
+                    }}
+                }},
+            }}
+            data = json.dumps(doc).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        elif self.path == "/mock-tool.tar.gz":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/gzip")
+            self.send_header("Content-Length", str(len(archive)))
+            self.end_headers()
+            self.wfile.write(archive)
+        else:
+            self.send_response(404)
+            self.end_headers()
+    def log_message(self, format, *args):
+        pass
+
+server.RequestHandlerClass = Handler
+signal.signal(signal.SIGTERM, lambda s, f: os._exit(0))
+print(port, flush=True)
+server.serve_forever()
+"##
+    );
+    fs::write(&script, srv_body).expect("write manifest server");
+
+    let mut srv = Command::new("python3")
+        .arg(&script)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn manifest server");
+
+    let port: u16 = {
+        use std::io::BufRead;
+        let stdout = srv.stdout.as_mut().expect("stdout");
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read port line");
+        line.trim().parse().expect("parse port")
+    };
+
+    let good_install = Command::new(bin())
+        .args([
+            "install",
+            "mock-tool",
+            "--manifest-url",
+            &format!("http://127.0.0.1:{port}/json"),
+            "--bin-dir",
+        ])
+        .arg(&bin_dir)
+        .output()
+        .expect("run good install");
+    assert_eq!(
+        good_install.status.code(),
+        Some(0),
+        "install failed: stderr={}",
+        String::from_utf8_lossy(&good_install.stderr)
+    );
+    let installed_path = bin_dir.join("mock-tool");
+    assert!(installed_path.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&installed_path)
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert!(mode & 0o111 != 0, "installed binary must be executable");
+    }
+
+    let bad_bin_dir = tmp.path().join("bad-bin");
+    let bad_install = Command::new(bin())
+        .args([
+            "install",
+            "mock-tool",
+            "--manifest-url",
+            &format!("http://127.0.0.1:{port}/bad/json"),
+            "--bin-dir",
+        ])
+        .arg(&bad_bin_dir)
+        .output()
+        .expect("run bad install");
+    assert_eq!(bad_install.status.code(), Some(1));
+    assert!(
+        !bad_bin_dir.join("mock-tool").exists(),
+        "mismatched SHA-256 binary must not be installed"
+    );
+
+    let _ = srv.kill();
+    let _ = srv.wait();
+}
+
+#[test]
+fn up_only_starts_selected_service_subset() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg_path = tmp.path().join("localhouse.toml");
+    let script = write_mock_server_script(tmp.path());
+
+    let mut cfg = LocalhouseConfig::for_preset(Preset::Ci);
+    cfg.workspace.console_port = pick_free_port("127.0.0.1").expect("console port");
+    cfg.auth.port = pick_free_port("127.0.0.1").expect("auth port");
+    cfg.auth.issuer = format!("http://127.0.0.1:{}/oidc/v1", cfg.auth.port);
+
+    let zb_port = pick_free_port("127.0.0.1").expect("zb port");
+    let sql_port = pick_free_port("127.0.0.1").expect("sql port");
+    cfg.services.insert(
+        "zerobus".to_string(),
+        mock_service_config(&script, zb_port, "zerobus"),
+    );
+    cfg.services.insert(
+        "sqlhouse".to_string(),
+        mock_service_config(&script, sql_port, "sqlhouse"),
+    );
+    fs::write(&cfg_path, cfg.to_toml_string().expect("serialize")).expect("write cfg");
+
+    let up = Command::new(bin())
+        .args(["up", "--config"])
+        .arg(&cfg_path)
+        .args(["--only", "zerobus", "--detach"])
+        .output()
+        .expect("run up --only");
+    assert!(
+        up.status.success(),
+        "up --only failed: stderr={}",
+        String::from_utf8_lossy(&up.stderr)
+    );
+
+    let state_path = tmp.path().join(".localhouse/state.json");
+    let state = load_state(&state_path)
+        .expect("load state")
+        .expect("state exists");
+    assert!(state.services.contains_key("zerobus"));
+    assert!(!state.services.contains_key("sqlhouse"));
+    let zb_pid = state.services["zerobus"].pid.expect("zb pid");
+    let sup_pid = state.console_pid.expect("sup pid");
+
+    // `sqlhouse` was excluded so its port must remain unbound.
+    assert!(TcpListener::bind(("127.0.0.1", sql_port)).is_ok());
+
+    let down = Command::new(bin())
+        .args(["down", "--config"])
+        .arg(&cfg_path)
+        .output()
+        .expect("run down");
+    assert!(down.status.success());
+    assert!(!state_path.exists());
+    assert!(!is_pid_alive(sup_pid));
+    assert!(!is_pid_alive(zb_pid));
+}
+
+#[test]
+fn cli_help_exit_codes_and_exec_propagation() {
+    let help = Command::new(bin())
+        .arg("--help")
+        .output()
+        .expect("run --help");
+    assert_eq!(help.status.code(), Some(0));
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    for expected in [
+        "EXIT CODES:",
+        "0  Success",
+        "1  Runtime",
+        "2  Invalid CLI",
+        "3  Doctor/health",
+    ] {
+        assert!(
+            help_text.contains(expected),
+            "missing '{expected}' in --help output"
+        );
+    }
+
+    let bad_flag = Command::new(bin())
+        .arg("--definitely-invalid-flag")
+        .output()
+        .expect("run invalid flag");
+    assert_eq!(bad_flag.status.code(), Some(2));
+
+    let exec_code = Command::new(bin())
+        .args(["exec", "--", "sh", "-c", "exit 42"])
+        .output()
+        .expect("run exec exit 42");
+    assert_eq!(exec_code.status.code(), Some(42));
+}

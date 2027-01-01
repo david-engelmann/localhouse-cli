@@ -5,6 +5,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -39,12 +40,19 @@ pub struct LocalAuthHandle {
 }
 
 impl LocalAuthHandle {
-    /// Gracefully stops the local auth server.
+    /// Gracefully stops the local auth server, aborting lingering keep-alive
+    /// connections after a bounded wait so shutdown never hangs.
     pub async fn shutdown(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
-        let _ = self.task.await;
+        if tokio::time::timeout(Duration::from_millis(500), &mut self.task)
+            .await
+            .is_err()
+        {
+            self.task.abort();
+            let _ = self.task.await;
+        }
     }
 }
 
