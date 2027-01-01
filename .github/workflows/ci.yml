@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-linux:
+    name: Build, Lint, Test & Docs (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test workspace
+        run: cargo test --workspace
+      - name: Doc check
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --no-deps
+      - name: Package check
+        run: cargo package --workspace --allow-dirty
+
+  msrv:
+    name: MSRV Check (1.95.0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Check MSRV compilation
+        run: cargo check --workspace --all-targets
+
+  supply-chain:
+    name: Supply Chain (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  leak-check:
+    name: Secret Leak Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scan repository files for secret-shaped strings
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          patterns = [
+              (r"\bdapi[A-Za-z0-9_-]{12,}\b", "Databricks dapi token"),
+              (r"\bdose[A-Za-z0-9_-]{12,}\b", "Databricks dose token"),
+              (r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", "AWS access key"),
+              (r"https?://[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\.(?:cloud\.databricks\.com|azuredatabricks\.net|gcp\.databricks\.com)", "Databricks workspace host"),
+              (r"Bearer\s+[A-Za-z0-9\-_=]{12,}\.[A-Za-z0-9\-_=]{12,}\.[A-Za-z0-9\-_=]{12,}", "Raw Bearer JWT"),
+          ]
+
+          skip_dirs = {".git", "target", ".localhouse"}
+          targets = []
+          for p in pathlib.Path(".").rglob("*"):
+              if not p.is_file():
+                  continue
+              if any(part in skip_dirs for part in p.parts):
+                  continue
+              if p.suffix.lower() in {".png", ".jpg", ".gif", ".ico", ".gz", ".tar", ".zip", ".wasm"}:
+                  continue
+              targets.append(p)
+
+          failures = []
+          for path in sorted(targets):
+              try:
+                  text = path.read_text(encoding="utf-8")
+              except UnicodeDecodeError:
+                  continue
+              for pat, desc in patterns:
+                  for m in re.finditer(pat, text):
+                      snippet = m.group(0)
+                      if "[REDACTED" in snippet:
+                          continue
+                      failures.append(f"{path}: matched {desc}: {snippet[:20]}...")
+
+          if failures:
+              print("\n".join(failures), file=sys.stderr)
+              sys.exit(1)
+          print(f"Leak scan clean across {len(targets)} file(s).")
+          PY
