@@ -105,6 +105,8 @@ Zero external CDN dependencies (Swiss-paper light mode default + obsidian dark t
 | `GET /` | Embedded local status UI: services, port map, PIDs, discovered Delta/Iceberg tables, copyable CLI snippets, live SSE log viewer. |
 | `GET /api/v1/status` | JSON orchestrator status, uptime, storage usage, service states, discovered tables, and command snippets. |
 | `GET /api/v1/logs` | Secret-scrubbed bounded ring-buffer logs as JSON (`?limit=200&service=zerobus`) or SSE (`?stream=1` or `Accept: text/event-stream`). |
+| `POST /api/v1/probe/{service}` | Run an on-demand HTTP health probe and return latency, status code, and secret-scrubbed response preview. |
+| `POST /api/v1/auth/mint` | Mint a synthetic dev-only local OAuth token for a seeded principal (`sp-localhouse-dev`, `sp-localhouse-readonly`). |
 | `GET /healthz` | Orchestrator liveness (`200 OK`). |
 | `GET /readyz` | Orchestrator readiness (`200 OK` when ready, `503` while starting). |
 

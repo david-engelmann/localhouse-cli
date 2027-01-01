@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.95.0"
 license = "MIT"
@@ -18,8 +18,8 @@ keywords = ["localhouse", "databricks", "delta-lake", "iceberg", "orchestrator"]
 categories = ["command-line-utilities", "development-tools", "database"]
 
 [workspace.dependencies]
-localhouse-core = { version = "0.1.0", path = "crates/localhouse-core" }
-localhouse-console = { version = "0.1.0", path = "crates/localhouse-console" }
+localhouse-core = { version = "0.1.1", path = "crates/localhouse-core" }
+localhouse-console = { version = "0.1.1", path = "crates/localhouse-console" }
 
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }

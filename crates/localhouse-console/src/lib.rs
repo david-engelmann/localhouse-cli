@@ -8,17 +8,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
+use localhouse_core::auth::{build_local_env, format_env_exports};
 use localhouse_core::catalog::{discover_catalog, CatalogEntry};
 use localhouse_core::config::LocalhouseConfig;
 use localhouse_core::error::{LocalhouseError, Result};
-use localhouse_core::logs::{LogBuffer, LogEntry};
+use localhouse_core::logs::{LogBuffer, LogEntry, LogStream};
 use localhouse_core::ports::parse_bind_ip;
+use localhouse_core::scrub::scrub_secrets;
 use localhouse_core::state::{dir_usage, DirUsage, ServiceState};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
@@ -28,6 +30,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
 
 const CONSOLE_HTML: &str = include_str!("console.html");
+const MAX_PROBE_PREVIEW_CHARS: usize = 300;
 
 /// Shared runtime state backing the embedded console routes.
 #[derive(Clone)]
@@ -74,20 +77,33 @@ pub struct CommandSnippet {
     pub command: String,
 }
 
+/// Non-secret summary of a seeded local synthetic service principal.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrincipalSummary {
+    pub client_id: String,
+    pub role: String,
+    pub comment: String,
+}
+
 /// JSON payload returned by `GET /api/v1/status`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusPayload {
     pub version: String,
     pub uptime_secs: u64,
     pub ready: bool,
+    pub bind: String,
+    pub console_port: u16,
     pub workspace_dir: String,
     pub data_dir: String,
     pub data_dir_usage: DirUsage,
     pub catalog: String,
     pub auth_url: Option<String>,
+    pub auth_principals: Vec<PrincipalSummary>,
     pub services: BTreeMap<String, ServiceState>,
     pub tables: Vec<CatalogEntry>,
     pub snippets: Vec<CommandSnippet>,
+    pub env_vars: BTreeMap<String, String>,
+    pub env_exports: String,
 }
 
 /// JSON payload returned by `GET /api/v1/logs` (non-streaming mode).
@@ -98,6 +114,34 @@ pub struct LogsPayload {
     pub entries: Vec<LogEntry>,
 }
 
+/// Result of an interactive live health probe via `POST /api/v1/probe/{service}`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProbeResponse {
+    pub service: String,
+    pub health_url: String,
+    pub ok: bool,
+    pub status_code: Option<u16>,
+    pub latency_ms: f64,
+    pub body_preview: String,
+    pub error: Option<String>,
+}
+
+/// Request body for `POST /api/v1/auth/mint`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MintAuthRequest {
+    pub client_id: String,
+}
+
+/// Result of minting a synthetic dev-only token via `POST /api/v1/auth/mint`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MintAuthResponse {
+    pub ok: bool,
+    pub status_code: Option<u16>,
+    pub latency_ms: f64,
+    pub endpoint: String,
+    pub body: serde_json::Value,
+}
+
 #[derive(Debug, Deserialize)]
 struct LogsQuery {
     limit: Option<usize>,
@@ -105,12 +149,14 @@ struct LogsQuery {
     stream: Option<u8>,
 }
 
-/// Builds the Axum router serving `/`, `/api/v1/status`, `/api/v1/logs`, `/healthz`, `/readyz`.
+/// Builds the Axum router serving the console UI and JSON/SSE APIs.
 pub fn build_router(state: ConsoleState) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/api/v1/status", get(status))
         .route("/api/v1/logs", get(logs_endpoint))
+        .route("/api/v1/probe/{service}", post(probe_service))
+        .route("/api/v1/auth/mint", post(mint_auth_token))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .with_state(state)
@@ -174,6 +220,20 @@ async fn status(State(state): State<ConsoleState>) -> impl IntoResponse {
         .map_or_else(|_| BTreeMap::new(), |guard| guard.clone());
     let tables = discover_catalog(&state.data_dir);
     let usage = dir_usage(&state.data_dir);
+    let layout = state.config.resolve_layout(&state.workspace_dir);
+    let env_vars = build_local_env(&state.config, &layout);
+    let env_exports = format_env_exports(&env_vars);
+    let auth_principals = state
+        .config
+        .auth
+        .principals
+        .iter()
+        .map(|p| PrincipalSummary {
+            client_id: p.client_id.clone(),
+            role: p.role.clone(),
+            comment: p.comment.clone(),
+        })
+        .collect();
 
     let mut snippets = vec![
         CommandSnippet {
@@ -208,15 +268,176 @@ async fn status(State(state): State<ConsoleState>) -> impl IntoResponse {
         version: env!("CARGO_PKG_VERSION").to_string(),
         uptime_secs: state.started_at.elapsed().as_secs(),
         ready: state.ready.load(Ordering::Acquire),
+        bind: state.config.workspace.bind.clone(),
+        console_port: state.config.workspace.console_port,
         workspace_dir: state.workspace_dir.display().to_string(),
         data_dir: state.data_dir.display().to_string(),
         data_dir_usage: usage,
         catalog: state.config.workspace.catalog.clone(),
         auth_url: state.auth_url.clone(),
+        auth_principals,
         services,
         tables,
         snippets,
+        env_vars,
+        env_exports,
     })
+}
+
+async fn probe_service(
+    State(state): State<ConsoleState>,
+    Path(service_name): Path<String>,
+) -> Response {
+    let health_url = {
+        let guard = state.services.read();
+        match guard {
+            Ok(map) => map.get(&service_name).map(|s| s.health_url.clone()),
+            Err(_) => None,
+        }
+    };
+
+    let Some(health_url) = health_url else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": format!("unknown service '{service_name}'")
+            })),
+        )
+            .into_response();
+    };
+
+    let client = reqwest::Client::new();
+    let started = Instant::now();
+    let result = client
+        .get(&health_url)
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await;
+    let latency_ms = (started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+
+    let payload = match result {
+        Ok(resp) => {
+            let code = resp.status();
+            let ok = code.is_success();
+            let raw_body = resp.text().await.unwrap_or_default();
+            let scrubbed = scrub_secrets(&raw_body);
+            let preview = truncate_chars(&scrubbed, MAX_PROBE_PREVIEW_CHARS);
+            state.logs.push(
+                "orchestrator",
+                LogStream::Orchestrator,
+                &format!(
+                    "manual probe '{service_name}' -> HTTP {} ({latency_ms:.1} ms)",
+                    code.as_u16()
+                ),
+            );
+            ProbeResponse {
+                service: service_name,
+                health_url,
+                ok,
+                status_code: Some(code.as_u16()),
+                latency_ms,
+                body_preview: preview,
+                error: None,
+            }
+        }
+        Err(err) => {
+            let err_msg = scrub_secrets(&err.to_string());
+            state.logs.push(
+                "orchestrator",
+                LogStream::Orchestrator,
+                &format!("manual probe '{service_name}' failed ({latency_ms:.1} ms): {err_msg}"),
+            );
+            ProbeResponse {
+                service: service_name,
+                health_url,
+                ok: false,
+                status_code: None,
+                latency_ms,
+                body_preview: String::new(),
+                error: Some(err_msg),
+            }
+        }
+    };
+
+    (StatusCode::OK, Json(payload)).into_response()
+}
+
+async fn mint_auth_token(
+    State(state): State<ConsoleState>,
+    Json(req): Json<MintAuthRequest>,
+) -> Response {
+    let Some(auth_url) = state.auth_url.clone() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "local auth server is disabled in this workspace"
+            })),
+        )
+            .into_response();
+    };
+
+    let Some(principal) = state
+        .config
+        .auth
+        .principals
+        .iter()
+        .find(|p| p.client_id == req.client_id)
+        .cloned()
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": format!("unknown local principal '{}'", req.client_id)
+            })),
+        )
+            .into_response();
+    };
+
+    let endpoint = format!("{auth_url}/oidc/v1/token");
+    let client = reqwest::Client::new();
+    let started = Instant::now();
+    let res = client
+        .post(&endpoint)
+        .timeout(Duration::from_secs(2))
+        .form(&[
+            ("grant_type", "client_credentials"),
+            ("client_id", principal.client_id.as_str()),
+            ("client_secret", principal.client_secret.as_str()),
+        ])
+        .send()
+        .await;
+    let latency_ms = (started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+
+    let payload = match res {
+        Ok(resp) => {
+            let code = resp.status();
+            let ok = code.is_success();
+            let text = resp.text().await.unwrap_or_default();
+            let body = serde_json::from_str::<serde_json::Value>(&text).unwrap_or_else(|_| {
+                serde_json::json!({
+                    "raw": truncate_chars(&scrub_secrets(&text), MAX_PROBE_PREVIEW_CHARS)
+                })
+            });
+            MintAuthResponse {
+                ok,
+                status_code: Some(code.as_u16()),
+                latency_ms,
+                endpoint,
+                body,
+            }
+        }
+        Err(err) => MintAuthResponse {
+            ok: false,
+            status_code: None,
+            latency_ms,
+            endpoint,
+            body: serde_json::json!({
+                "error": scrub_secrets(&err.to_string())
+            }),
+        },
+    };
+
+    (StatusCode::OK, Json(payload)).into_response()
 }
 
 async fn logs_endpoint(
@@ -270,12 +491,24 @@ fn to_sse_event(entry: LogEntry) -> Option<std::result::Result<Event, Infallible
     Some(Ok(Event::default().data(json)))
 }
 
+fn truncate_chars(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        value.to_string()
+    } else {
+        let mut out: String = value.chars().take(max_chars).collect();
+        out.push('…');
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use localhouse_core::config::Preset;
+    use localhouse_core::auth::start_local_auth_server;
+    use localhouse_core::config::{Preset, DEV_PRINCIPAL_ID};
     use localhouse_core::logs::LogStream;
     use localhouse_core::ports::pick_free_port;
+    use localhouse_core::state::ServiceStatus;
 
     #[test]
     fn console_html_has_zero_external_cdn_assets() {
@@ -333,7 +566,7 @@ mod tests {
             .text()
             .await
             .expect("html text");
-        assert!(html.contains("localhouse console"));
+        assert!(html.contains("localhouse"));
 
         assert_eq!(
             client
@@ -374,6 +607,9 @@ mod tests {
             .expect("status json");
         assert!(status_json.ready);
         assert!(!status_json.snippets.is_empty());
+        assert!(!status_json.env_vars.is_empty());
+        assert!(!status_json.auth_principals.is_empty());
+        assert!(status_json.env_exports.contains("DATABRICKS_TOKEN="));
 
         let logs_json: LogsPayload = client
             .get(format!("{}/api/v1/logs", handle.url))
@@ -452,5 +688,128 @@ mod tests {
             "console shutdown hung with an open SSE client"
         );
         drop(sse_resp);
+    }
+
+    #[tokio::test]
+    async fn console_probe_and_auth_mint_endpoints_work() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = LocalhouseConfig::for_preset(Preset::Ci);
+        cfg.workspace.console_port = pick_free_port("127.0.0.1").expect("console port");
+        cfg.auth.port = pick_free_port("127.0.0.1").expect("auth port");
+        cfg.auth.issuer = format!("http://127.0.0.1:{}/oidc/v1", cfg.auth.port);
+
+        let logs = LogBuffer::new(32);
+        let auth_handle = start_local_auth_server(&cfg, logs.clone())
+            .await
+            .expect("start auth");
+
+        // Spin up a tiny loopback target service for probing.
+        let probe_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
+        let probe_addr = probe_listener.local_addr().expect("addr");
+        let fake_secret = format!("dapi{}", "0123456789abcdef");
+        let fake_secret_clone = fake_secret.clone();
+        let target_router = Router::new().route(
+            "/healthz",
+            get(move || {
+                let s = fake_secret_clone.clone();
+                async move { format!(r#"{{"status":"ok","note":"{s}"}}"#) }
+            }),
+        );
+        let target_task = tokio::spawn(async move {
+            let _ = axum::serve(probe_listener, target_router).await;
+        });
+
+        let mut services = BTreeMap::new();
+        services.insert(
+            "zerobus".to_string(),
+            ServiceState {
+                name: "zerobus".to_string(),
+                binary: "zerobusd".to_string(),
+                pid: Some(std::process::id()),
+                pgid: None,
+                port: probe_addr.port(),
+                grpc_port: Some(50051),
+                health_url: format!("http://{probe_addr}/healthz"),
+                status: ServiceStatus::Ready,
+                started_at: "2027-01-01T00:00:00.000Z".to_string(),
+                last_error: None,
+            },
+        );
+
+        let state = ConsoleState {
+            started_at: Instant::now(),
+            config: Arc::new(cfg),
+            workspace_dir: tmp.path().to_path_buf(),
+            data_dir: tmp.path().join(".localhouse/data"),
+            services: Arc::new(RwLock::new(services)),
+            logs,
+            auth_url: Some(auth_handle.url.clone()),
+            ready: Arc::new(AtomicBool::new(true)),
+        };
+
+        let handle = start_console_server(state).await.expect("start console");
+        let client = reqwest::Client::new();
+
+        // Unknown service -> 404
+        assert_eq!(
+            client
+                .post(format!("{}/api/v1/probe/does-not-exist", handle.url))
+                .send()
+                .await
+                .expect("probe 404")
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        // Live service probe -> 200 OK with scrubbed body preview
+        let probe: ProbeResponse = client
+            .post(format!("{}/api/v1/probe/zerobus", handle.url))
+            .send()
+            .await
+            .expect("probe zerobus")
+            .json()
+            .await
+            .expect("probe json");
+        assert!(probe.ok);
+        assert_eq!(probe.status_code, Some(200));
+        assert!(probe.body_preview.contains("[REDACTED_DAPI_TOKEN]"));
+        assert!(!probe.body_preview.contains(&fake_secret));
+
+        // Synthetic local token mint -> 200 OK
+        let mint: MintAuthResponse = client
+            .post(format!("{}/api/v1/auth/mint", handle.url))
+            .json(&MintAuthRequest {
+                client_id: DEV_PRINCIPAL_ID.to_string(),
+            })
+            .send()
+            .await
+            .expect("mint token")
+            .json()
+            .await
+            .expect("mint json");
+        assert!(mint.ok);
+        assert_eq!(mint.status_code, Some(200));
+        assert!(mint.body["access_token"]
+            .as_str()
+            .expect("access_token")
+            .starts_with("localhouse-dev-only-token-"));
+
+        // Unknown principal -> 404
+        assert_eq!(
+            client
+                .post(format!("{}/api/v1/auth/mint", handle.url))
+                .json(&MintAuthRequest {
+                    client_id: "unknown-sp".to_string(),
+                })
+                .send()
+                .await
+                .expect("mint unknown")
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        handle.shutdown().await;
+        auth_handle.shutdown().await;
+        target_task.abort();
     }
 }

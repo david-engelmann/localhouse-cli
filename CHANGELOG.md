@@ -4,6 +4,16 @@ All notable changes to `localhouse-cli` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2027-01-01
+
+### Added
+- Redesigned embedded zero-CDN local console UI with fixed navigation sidebar, frosted glass topbar, Atelier Paper light & Obsidian Studio dark themes, 5 views (`Overview`, `Services`, `Catalog`, `Auth & Env`, `Live Logs`), keyboard shortcuts (`1–5`, `/`, `T`, `R`), DuckDB SQL (`delta_scan` / `iceberg_scan`) copy helpers, searchable environment inspector, and recessed dark terminal log explorer.
+- Interactive console API endpoints: `POST /api/v1/probe/{service}` (live HTTP health check with latency & secret-scrubbed response preview) and `POST /api/v1/auth/mint` (synthetic local OAuth 2.0 token playground).
+- Enriched `GET /api/v1/status` payload with `bind`, `console_port`, `env_vars`, `env_exports`, and non-secret `auth_principals`.
+
+### Fixed
+- Eliminated log-stream text clipping with wrap-on default, fixed Quick Commands ellipsis truncation, aligned single-line headers/principal IDs, and balanced Overview catalog/commands cards.
+
 ## [0.1.0] - 2026-12-29
 
 ### Added
