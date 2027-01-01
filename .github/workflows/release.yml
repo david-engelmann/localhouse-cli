@@ -37,6 +37,52 @@ jobs:
           name: linux-release-artifact
           path: dist/*
 
+  publish-crates:
+    name: Publish Workspace Crates to crates.io
+    needs: [build-linux]
+    runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check crates.io publish state
+        id: check
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          CRATES=(localhouse-core localhouse-console localhouse-cli)
+          MISSING=()
+          for crate in "${CRATES[@]}"; do
+            if curl -sf -A "localhouse-cli-release-ci" "https://crates.io/api/v1/crates/${crate}/${VERSION}" >/dev/null; then
+              echo "Already published: ${crate}@${VERSION}"
+            else
+              MISSING+=("${crate}")
+            fi
+          done
+          echo "missing=${MISSING[*]}" >> "${GITHUB_OUTPUT}"
+          echo "count=${#MISSING[@]}" >> "${GITHUB_OUTPUT}"
+      - name: Authenticate with crates.io (OIDC Trusted Publishing)
+        id: auth
+        if: ${{ steps.check.outputs.missing != '' }}
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish missing workspace crates
+        if: ${{ steps.check.outputs.missing != '' }}
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          MISSING: ${{ steps.check.outputs.missing }}
+          MISSING_COUNT: ${{ steps.check.outputs.count }}
+        run: |
+          if [ "${MISSING_COUNT}" -eq 3 ]; then
+            cargo publish --workspace --locked
+          else
+            for crate in ${MISSING}; do
+              cargo publish -p "${crate}" --locked
+            done
+          fi
+
   publish-release:
     name: Create GitHub Release (Linux)
     needs: [build-linux]

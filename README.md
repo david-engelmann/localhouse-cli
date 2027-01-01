@@ -2,6 +2,8 @@
 
 <p align="center">
   <a href="https://github.com/david-engelmann/localhouse-cli/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/david-engelmann/localhouse-cli/ci.yml?branch=main&style=flat-square&label=CI" alt="CI" /></a>
+  <a href="https://crates.io/crates/localhouse-cli"><img src="https://img.shields.io/crates/v/localhouse-cli?style=flat-square&color=ff5a36" alt="crates.io" /></a>
+  <a href="https://docs.rs/localhouse-core"><img src="https://img.shields.io/docsrs/localhouse-core?style=flat-square&label=docs.rs" alt="docs.rs" /></a>
   <a href="https://github.com/david-engelmann/localhouse-cli/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-3b82f6?style=flat-square" alt="License: MIT" /></a>
   <a href="https://localhouse.dev/"><img src="https://img.shields.io/badge/suite-localhouse.dev-0f6b63?style=flat-square" alt="localhouse.dev" /></a>
 </p>
@@ -9,6 +11,19 @@
 **Single-command orchestrator for the [`localhouse.dev`](https://localhouse.dev) suite** — `localhouse init && localhouse up` boots shared Delta/Iceberg local storage, shared local synthetic OAuth 2.0 / Unity Catalog identity, health-checked child daemons (`zerobusd`, `opensharing`, `sqlhoused`, `vectorhoused`), and a crisp embedded status console with zero cloud credentials.
 
 > Not affiliated with or endorsed by Databricks.
+
+## Install
+
+```bash
+# Fast SHA-256 verified prebuilt binary (Linux x86_64, macOS arm64/x86_64)
+curl -fsSL https://get.localhouse.dev/localhouse | sh
+
+# Or prebuilt binary via cargo-binstall
+cargo binstall localhouse-cli
+
+# Or build from crates.io / source (requires Rust 1.95.0+)
+cargo install localhouse-cli
+```
 
 ## 60-Second Quickstart
 

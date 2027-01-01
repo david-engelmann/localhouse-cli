@@ -256,14 +256,14 @@
     }
     .log-line {
       display: grid;
-      grid-template-columns: 88px 104px 68px 1fr;
-      gap: 8px;
-      padding: 1px 0;
+      grid-template-columns: 88px 108px 96px 1fr;
+      gap: 10px;
+      padding: 2px 0;
       border-bottom: 1px solid color-mix(in srgb, var(--border) 45%, transparent);
     }
     .log-ts { color: var(--ink-muted); }
-    .log-svc { color: var(--accent); font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
-    .log-stream { color: var(--ink-muted); }
+    .log-svc { color: var(--accent); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .log-stream { color: var(--ink-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .log-stream.stderr { color: var(--err); }
     .log-msg { white-space: pre-wrap; word-break: break-word; }
     .empty {
@@ -542,7 +542,8 @@
           document.getElementById("catalog-pill").textContent = "catalog: " + data.catalog;
           document.getElementById("data-dir-pill").textContent = data.data_dir;
           document.getElementById("kpi-bytes").textContent = formatBytes(data.data_dir_usage.bytes);
-          document.getElementById("kpi-files").textContent = data.data_dir_usage.files + " files";
+          const fileCount = data.data_dir_usage.files || 0;
+          document.getElementById("kpi-files").textContent = fileCount + (fileCount === 1 ? " file" : " files");
           document.getElementById("kpi-tables").textContent = String((data.tables || []).length);
           document.getElementById("kpi-uptime").textContent = formatUptime(data.uptime_secs || 0);
           document.getElementById("kpi-version").textContent = "v" + data.version;

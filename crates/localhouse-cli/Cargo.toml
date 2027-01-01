@@ -8,9 +8,15 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
+documentation = "https://docs.rs/localhouse-cli"
 keywords.workspace = true
 categories.workspace = true
 readme = "../../README.md"
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/localhouse-v{ version }-{ target }.tar.gz"
+bin-dir = "localhouse"
+pkg-fmt = "tgz"
 
 [[bin]]
 name = "localhouse"

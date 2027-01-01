@@ -534,3 +534,15 @@ fn cli_help_exit_codes_and_exec_propagation() {
         .expect("run exec exit 42");
     assert_eq!(exec_code.status.code(), Some(42));
 }
+
+#[test]
+fn example_localhouse_toml_parses_and_validates() {
+    let example =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/localhouse.toml");
+    let cfg = LocalhouseConfig::load_file(&example).expect("load examples/localhouse.toml");
+    assert_eq!(cfg.workspace.catalog, "main");
+    assert!(cfg.services.contains_key("zerobus"));
+    assert!(cfg.services.contains_key("opensharing"));
+    assert!(cfg.services.contains_key("sqlhouse"));
+    assert!(cfg.services.contains_key("vectorhouse"));
+}
